@@ -25,7 +25,7 @@ import threading
 import time
 import uuid
 import zlib
-from collections.abc import Buffer, Iterator
+from collections.abc import Buffer, Iterator, Sequence
 from contextlib import closing, contextmanager
 from email.parser import BytesParser
 from http.client import HTTPMessage
@@ -716,29 +716,61 @@ class _ImmutableSourceLoader(machinery.SourceFileLoader):
         pass
 
 
-class _PrivateSourceHook:
-    """A normal FileFinder restricted to one immutable project's directory tree."""
+class _PrivateSourceFinder:
+    """Resolve only the bundled project modules with the immutable source loader."""
 
     def __init__(self, generation: Path) -> None:
-        self.generation = generation.resolve()
-        self._dota2forge_generation = str(self.generation)
+        self.generation = generation
+        self._dota2forge_generation = str(generation)
 
-    def __call__(self, value: str) -> machinery.FileFinder:
-        path = Path(value).absolute()
-        if not path.is_relative_to(self.generation) or not path.is_dir():
-            raise ImportError
-        return machinery.FileFinder(str(path), (_ImmutableSourceLoader, machinery.SOURCE_SUFFIXES))
+    def find_spec(
+        self, fullname: str, path: Sequence[str] | None = None, target: ModuleType | None = None
+    ) -> machinery.ModuleSpec | None:
+        # Older runtimes also remove the generation path when handing off ownership.
+        if (
+            fullname.partition(".")[0] not in PACKAGES.values()
+            or self._dota2forge_generation not in sys.path
+        ):
+            return None
+        parent, _, _ = fullname.rpartition(".")
+        directory = self.generation.joinpath(*parent.split(".")) if parent else self.generation
+        if path is not None and str(directory) not in path:
+            return None
+        finder = machinery.FileFinder(
+            str(directory), (_ImmutableSourceLoader, machinery.SOURCE_SUFFIXES)
+        )
+        spec = finder.find_spec(fullname)
+        if spec is None:
+            raise ModuleNotFoundError(f"No module named {fullname!r}", name=fullname)
+        return spec
 
 
-def _install_source_hook(generation: Path) -> None:
-    """Preserve the host's import behavior and cache policy outside the private tree."""
-    resolved = generation.resolve()
-    private = str(resolved)
-    if not any(getattr(hook, "_dota2forge_generation", None) == private for hook in sys.path_hooks):
-        sys.path_hooks.insert(0, _PrivateSourceHook(resolved))
+def _install_source_finder(generation: Path) -> None:
+    private = str(generation)
+    if not any(
+        getattr(finder, "_dota2forge_generation", None) == private for finder in sys.meta_path
+    ):
+        sys.meta_path.insert(0, _PrivateSourceFinder(generation))
+    if private in sys.path:
+        sys.path.remove(private)
+    sys.path.insert(0, private)
+
+
+def _remove_runtime_importers(generation: Path) -> None:
+    private = str(generation)
+    sys.path[:] = [path for path in sys.path if path != private]
+    sys.meta_path[:] = [
+        finder
+        for finder in sys.meta_path
+        if getattr(finder, "_dota2forge_generation", None) != private
+    ]
+    # a17 and earlier used a path hook. Never reinstall it, including on rollback.
+    for hook in tuple(sys.path_hooks):
+        if getattr(hook, "_dota2forge_generation", None) == private:
+            sys.path_hooks.remove(hook)
     for value in tuple(sys.path_importer_cache):
-        if Path(value).absolute().is_relative_to(resolved):
-            del sys.path_importer_cache[value]
+        if Path(value).absolute().is_relative_to(generation):
+            sys.path_importer_cache.pop(value, None)
 
 
 class BundledRuntime:
@@ -960,11 +992,7 @@ class BundledRuntime:
                     generation.resolve()
                 ):
                     raise BootstrapError("module_conflict")
-            private = str(generation)
-            _install_source_hook(generation)
-            if private in sys.path:
-                sys.path.remove(private)
-            sys.path.insert(0, private)
+            _install_source_finder(generation.resolve())
             self.state, self.error = "runtime_available", None
         except BootstrapError as exc:
             self.state, self.error = "failed", exc.code
@@ -1086,7 +1114,6 @@ class RuntimeSwitch:
         self.old, self.new = old.resolve(), new.resolve()
         self.bridge_name = bridge_name
         self.modules = self.verify()
-        self.hooks = list(sys.path_hooks)
         self.detached = False
 
     def verify(self) -> dict[str, ModuleType]:
@@ -1128,14 +1155,7 @@ class RuntimeSwitch:
         self.modules = self.verify()
         for name in self.modules:
             sys.modules.pop(name)
-        old = str(self.old)
-        sys.path[:] = [path for path in sys.path if path != old]
-        sys.path_hooks[:] = [
-            hook for hook in sys.path_hooks if getattr(hook, "_dota2forge_generation", None) != old
-        ]
-        for value in tuple(sys.path_importer_cache):
-            if Path(value).absolute().is_relative_to(self.old):
-                del sys.path_importer_cache[value]
+        _remove_runtime_importers(self.old)
         self.detached = True
 
     def restore(self) -> None:
@@ -1147,19 +1167,7 @@ class RuntimeSwitch:
                 raise BootstrapError("module_conflict")
             sys.modules.pop(name)
         sys.modules.update(self.modules)
-        # Preserve unrelated paths/finders introduced during async initialization.
-        new = str(self.new)
-        sys.path[:] = [path for path in sys.path if path != new]
-        if str(self.old) not in sys.path:
-            sys.path.insert(0, str(self.old))
-        sys.path_hooks[:] = [
-            hook for hook in sys.path_hooks if getattr(hook, "_dota2forge_generation", None) != new
-        ]
-        for hook in self.hooks:
-            if getattr(hook, "_dota2forge_generation", None) == str(self.old):
-                sys.path_hooks.insert(0, hook)
-        for value in tuple(sys.path_importer_cache):
-            if Path(value).absolute().is_relative_to(self.new):
-                del sys.path_importer_cache[value]
+        _remove_runtime_importers(self.new)
+        _install_source_finder(self.old)
         claim_runtime(self.previous, self.owner_key)
         self.detached = False
