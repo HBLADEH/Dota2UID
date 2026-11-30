@@ -1,5 +1,5 @@
 {
-  "release_tag": "v0.1.0a17",
+  "release_tag": "v0.1.0a18",
   "repository": "https://github.com/HBLADEH/Dota2UID",
   "schema_version": 1,
   "wheels": {
@@ -16,8 +16,8 @@
       "sha256": "825022102a407b0ade98c262529ae5fc60dd4f72c2da315980dc75d6807be0e8"
     },
     "dota2uid": {
-      "filename": "dota2uid-0.1.0a17-py3-none-any.whl",
-      "sha256": "5bc0a3851941e26a2e7ac5deeabb8aa6e39f0440a1383517608572e2175c6f0f"
+      "filename": "dota2uid-0.1.0a18-py3-none-any.whl",
+      "sha256": "6a4ee9c85deb25872c8771405e34da289633c67f306147064943018c6bab1021"
     }
   }
 }
